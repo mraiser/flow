@@ -91,6 +91,52 @@ fn try_get_os_random_u64_seed() -> Option<u64> {
 }
 
 
+// --- Secure randomness: the OS CSPRNG, fail-closed ---
+// For anything an attacker must not predict: keys, nonces, session ids,
+// passwords. Unlike fill_bytes, these never fall back to a seeded PRNG - if
+// the OS source is unavailable they panic, because a predictable key is worse
+// than no key.
+
+#[cfg(target_family = "unix")]
+fn os_random(buffer: &mut [u8]) -> Result<(), String> {
+  let mut f = File::open("/dev/urandom").map_err(|e| format!("cannot open /dev/urandom: {}", e))?;
+  f.read_exact(buffer).map_err(|e| format!("cannot read /dev/urandom: {}", e))
+}
+
+#[cfg(target_os = "windows")]
+fn os_random(buffer: &mut [u8]) -> Result<(), String> {
+  self::windows_rng::get_random_bytes(buffer)
+}
+
+#[cfg(not(any(target_family = "unix", target_os = "windows")))]
+fn os_random(_buffer: &mut [u8]) -> Result<(), String> {
+  Err("no OS CSPRNG on this platform".to_string())
+}
+
+/// Fills `buffer` from the OS CSPRNG (/dev/urandom, BCryptGenRandom).
+/// Panics if the OS source fails; never falls back to a predictable PRNG.
+pub fn secure_bytes(buffer: &mut [u8]) {
+  if buffer.is_empty() { return; }
+  if let Err(e) = os_random(buffer) { panic!("secure_bytes: {}", e); }
+}
+
+/// A uniformly random u64 from the OS CSPRNG (fail-closed).
+pub fn secure_u64() -> u64 {
+  let mut b = [0u8; 8];
+  secure_bytes(&mut b);
+  u64::from_le_bytes(b)
+}
+
+/// 128 bits from the OS CSPRNG as 32 lowercase hex chars (fail-closed).
+/// The house generator for session ids, tokens and other secrets.
+pub fn secure_id() -> String {
+  let mut b = [0u8; 16];
+  secure_bytes(&mut b);
+  let mut s = String::with_capacity(32);
+  for x in b.iter() { let _ = write!(s, "{:02x}", x); }
+  s
+}
+
 // --- XorShift64: A simple pseudo-random number generator ---
 // This is NOT cryptographically secure. Used as a fallback or for user-seeded instances.
 struct XorShift64 {
@@ -459,3 +505,30 @@ pub fn uuid() -> Result<String, std::io::Error> {
    }
    }
    */
+
+#[cfg(test)]
+mod secure_tests {
+  use super::*;
+
+  #[test]
+  fn secure_id_shape_and_uniqueness() {
+    let mut seen = std::collections::HashSet::new();
+    for _ in 0..1000 {
+      let id = secure_id();
+      assert_eq!(id.len(), 32);
+      assert!(id.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+      assert!(seen.insert(id));
+    }
+  }
+
+  #[test]
+  fn secure_bytes_fills_and_varies() {
+    let mut a = [0u8; 64]; let mut b = [0u8; 64];
+    secure_bytes(&mut a); secure_bytes(&mut b);
+    assert_ne!(a, b);
+    assert_ne!(a, [0u8; 64]);
+    let mut empty: [u8; 0] = [];
+    secure_bytes(&mut empty);
+    assert_ne!(secure_u64(), secure_u64());
+  }
+}

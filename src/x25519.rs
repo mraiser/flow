@@ -1,4 +1,4 @@
-use crate::rand::fill_bytes;
+use crate::rand::secure_bytes;
 use core::fmt::{Debug, Formatter};
 use core::ops::{Add, AddAssign, Mul, MulAssign, Neg, Sub, SubAssign};
 
@@ -92,7 +92,8 @@ pub fn x25519(private_key: [u8; 32], peer_public_key: [u8; 32]) -> [u8; 32] {
 /// The returned private key is already clamped.
 pub fn generate_x25519_keypair_no_dalek() -> ([u8; 32], [u8; 32]) {
   let mut private_key_random_bytes = [0u8; 32];
-  fill_bytes(&mut private_key_random_bytes);
+  // Keys come only from the OS CSPRNG - never a seeded PRNG fallback.
+  secure_bytes(&mut private_key_random_bytes);
 
   let clamped_private_key = clamp_integer(private_key_random_bytes);
   let basepoint = MontgomeryPoint(X25519_BASEPOINT_BYTES);

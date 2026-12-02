@@ -18,6 +18,7 @@ pub mod appserver;
 pub mod x25519;
 pub mod blake2b;
 pub mod aes;
+pub mod chacha20poly1305;
 pub mod mcp;
 pub mod stepper;
 pub mod fastrun;
