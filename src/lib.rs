@@ -3,6 +3,7 @@ pub mod flowlang;
 pub mod code;
 pub mod case;
 pub mod command;
+pub mod callapi;
 pub mod datastore;
 pub mod hotswap;
 pub mod primitives;
@@ -17,8 +18,10 @@ pub mod appserver;
 pub mod x25519;
 pub mod blake2b;
 pub mod aes;
+pub mod chacha20poly1305;
 pub mod mcp;
 pub mod stepper;
+pub mod fastrun;
 
 pub mod cmdinit;
 
@@ -26,6 +29,10 @@ pub mod cmdinit;
 pub mod javacmd;
 #[cfg(feature="javascript_runtime")]
 pub mod jscmd;
+#[cfg(feature="javascript_runtime")]
+mod jsweb;
+#[cfg(feature="javascript_runtime")]
+mod jsndata;
 #[cfg(feature="python_runtime")]
 pub mod pyenv;
 #[cfg(feature="python_runtime")]
