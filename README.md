@@ -681,6 +681,13 @@ cargo build --features java_runtime        # loads a JVM via JNI
   AES-NI, AArch64 ARMv8 crypto extension; detected at runtime through
   `core::arch`) and otherwise on plain table-driven software, which is not
   constant-time against a local cache-timing observer.
+- **Post-quantum key exchange:** `flowlang::mlkem` is a vendored ML-KEM
+  (FIPS 203) in all three parameter sets (512, 768, 1024), built on a
+  vendored SHA-3 / SHAKE (`flowlang::sha3`, FIPS 202). Secret-dependent
+  arithmetic is branch-free and division-free, decapsulation uses the
+  standard's implicit rejection, and both are verified against NIST's
+  vectors. It is meant to run hybrid, next to X25519, with both secrets fed
+  to one KDF. It is not a FIPS 140 validated module.
 
 ## Testing
 
@@ -714,7 +721,13 @@ which wraps the BLAKE2 reference C code), and FIPS 197 conformance for the
 vendored AES-256 (the Appendix C.3 block and A.3 key schedule, the NIST
 SP 800-38A ECB vectors, and further cases derived with OpenSSL, every one run
 on both the hardware and the software backend, plus a randomized
-hardware-vs-software agreement sweep). The AArch64 backend can be exercised
+hardware-vs-software agreement sweep), FIPS 202 conformance for the vendored
+SHA-3 / SHAKE (`tests/sha3.rs`: the published examples plus lengths across
+every rate boundary, derived with python's `hashlib`), and FIPS 203
+conformance for the vendored ML-KEM (`tests/mlkem.rs`: NIST ACVP vectors for
+key generation, encapsulation, decapsulation of valid and modified
+ciphertexts, and both key checks; the committed file is a subset, and
+`FLOWLANG_MLKEM_KAT=<file>` runs a larger set in the same format). The AArch64 backend can be exercised
 from an x86-64 host under user-mode QEMU, which emulates the crypto
 extension:
 
