@@ -137,12 +137,15 @@ for stream in listener.incoming() {
         }
       }
     
+      // The WEBSOCKS guard must drop at the end of this block. Bound as
+      // `&mut WEBSOCKS.write().unwrap()` it lived to the end of the request:
+      // the handler ran under the lock, websocket/websocket_read/
+      // websocket_write could never take it, and the decr below deadlocked.
       let stream_id;
-      //unsafe {
-        let x = &mut WEBSOCKS.write().unwrap();
-        let x = x.as_mut().unwrap();
-        stream_id = x.push((stream.try_clone().unwrap(), reader));
-      //}
+      {
+        let mut x = WEBSOCKS.write().unwrap_or_else(|e| e.into_inner());
+        stream_id = x.as_mut().unwrap().push((stream.try_clone().unwrap(), reader));
+      }
       
       let cmd:String;
       if path.contains("?"){
@@ -270,7 +273,7 @@ for stream in listener.incoming() {
 
       //unsafe 
       {
-        let mut x = WEBSOCKS.write().unwrap();
+        let mut x = WEBSOCKS.write().unwrap_or_else(|e| e.into_inner());
         let x = x.as_mut().unwrap();
         x.decr(stream_id);
       }
@@ -387,6 +390,45 @@ for stream in listener.incoming() {
 
 static START: Once = Once::new();
 pub static WEBSOCKS:RwLock<Option<Heap<(TcpStream, TcpStream)>>> = RwLock::new(None);
+
+// Largest message websocket_read assembles from one frame or a run of
+// fragments - the 16 MiB newbound's own listener allows. The length comes
+// straight off the wire (up to 2^64), so a frame whose declared length would
+// pass the cap is refused with close code 1009 before anything is allocated.
+pub const MAX_WEBSOCKET_MESSAGE: usize = 16 * 1024 * 1024;
+
+// Held while one websocket frame is written, so frames from different threads
+// (websocket_write callers, websocket_read's pongs) never interleave on the
+// wire. Separate from WEBSOCKS: a slow client can hold up other websocket
+// writers, but never the listener or the socket table.
+static WEBSOCKET_WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+// A handle on websocket stream_id. The WEBSOCKS lock is held only for the
+// lookup, and a lock poisoned by an earlier panic is still used.
+pub fn websocket_stream(stream_id: i64) -> TcpStream {
+  let mut heap = WEBSOCKS.write().unwrap_or_else(|e| e.into_inner());
+  let heap = heap.as_mut().expect("HTTP listener not started");
+  heap.get(stream_id as usize).0.try_clone().expect("Websocket stream unavailable")
+}
+
+// Write one FIN frame (opcode + unmasked payload) whole. False if the socket failed.
+pub fn websocket_send(stream: &mut TcpStream, opcode: u8, payload: &[u8]) -> bool {
+  let n = payload.len();
+  let mut frame: Vec<u8> = Vec::with_capacity(n + 10);
+  frame.push(0x80 | (opcode & 0x0f));
+  if n < 126 { frame.push(n as u8); }
+  else if n < 65536 { frame.push(126); frame.extend_from_slice(&(n as u16).to_be_bytes()); }
+  else { frame.push(127); frame.extend_from_slice(&(n as u64).to_be_bytes()); }
+  frame.extend_from_slice(payload);
+  let _guard = WEBSOCKET_WRITE.lock().unwrap_or_else(|e| e.into_inner());
+  stream.write_all(&frame).is_ok() && stream.flush().is_ok()
+}
+
+// Send a close frame with status code (1002 protocol error, 1009 too big) and drop the connection.
+pub fn websocket_fail(stream: &mut TcpStream, code: u16) {
+  let _ = websocket_send(stream, 8, &code.to_be_bytes());
+  let _ = stream.shutdown(std::net::Shutdown::Both);
+}
 
 // Caps on the request head, which is read before anything else.
 pub const MAX_REQUEST_LINE: usize = 1024 * 1024;
