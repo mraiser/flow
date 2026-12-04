@@ -80,27 +80,51 @@ for stream in listener.incoming() {
   thread::spawn(move || {
     let remote_addr = stream.peer_addr().unwrap();
     let mut reader = stream.try_clone().unwrap();
-    let mut line = read_line(&mut reader);
+    let mut line = match read_line_capped(&mut reader, MAX_REQUEST_LINE) {
+      Ok(l) => l,
+      Err(_) => { refuse_head(&mut stream, "414 URI Too Long"); return; }
+    };
     let mut count = line.len();
     if count > 2 {
-      line = (&line[0..count-2]).to_string();
-      count = line.find(" ").unwrap();
+      if line.ends_with("\r\n") { line.truncate(count-2); }
+      count = match line.find(" ") {
+        Some(i) => i,
+        None => { refuse_head(&mut stream, "400 Bad Request"); return; }
+      };
       let method = (&line[0..count]).to_string();
       line = (&line[count+1..]).to_string();
-      count = line.find(" ").unwrap();
+      count = match line.find(" ") {
+        Some(i) => i,
+        None => { refuse_head(&mut stream, "400 Bad Request"); return; }
+      };
       let protocol = (&line[count+1..]).to_string();
       let path = (&line[0..count]).to_string();
 
       let mut headers = DataObject::new();
       let mut last = "".to_string();
+      let mut header_count = 0usize;
+      let mut header_bytes = 0usize;
       loop {
-        let line = read_line(&mut reader);
+        let line = match read_line_capped(&mut reader, MAX_HEADER_LINE) {
+          Ok(l) => l,
+          Err(_) => { refuse_head(&mut stream, "431 Request Header Fields Too Large"); return; }
+        };
         let mut count = line.len();
-        if count == 2 {
+        if count <= 2 {
           break;
         }
-        if (&line[0..1]).to_string() != " ".to_string(){
-          count = line.find(":").unwrap();
+        // Folded continuation lines count too.
+        header_count += 1;
+        header_bytes += count;
+        if header_count > MAX_HEADER_COUNT || header_bytes > MAX_HEADER_BYTES {
+          refuse_head(&mut stream, "431 Request Header Fields Too Large");
+          return;
+        }
+        if !line.starts_with(' ') {
+          count = match line.find(":") {
+            Some(i) => i,
+            None => { refuse_head(&mut stream, "400 Bad Request"); return; }
+          };
           let mut key = (&line[0..count]).to_string();
           key = key.to_uppercase();
           let mut val = (&line[count+1..]).to_string();
@@ -124,6 +148,7 @@ for stream in listener.incoming() {
           last = key;
         }
         else {
+          if last.is_empty() { refuse_head(&mut stream, "400 Bad Request"); return; }
           let d = headers.get_property(&last);
           if d.is_array(){
             let mut v = d.array();
@@ -146,56 +171,51 @@ for stream in listener.incoming() {
 
       if method == "POST" {
         // extractPOSTParams
-        let clstr = headers.get_string("CONTENT-LENGTH");
-        let ctstr = headers.get_string("CONTENT-TYPE");
-        let mut max = clstr.parse::<i64>().unwrap();
+        // The form body is read whole - exactly Content-Length bytes, capped
+        // at MAX_FORM_BODY - and parsed from that buffer. The parser never
+        // reads the socket, so it cannot run past the declared length, wait
+        // on the last value for the client to hang up, or swallow a
+        // pipelined next request. No Content-Length means an empty body.
+        let max: usize = if headers.has("CONTENT-LENGTH") {
+          let d = headers.get_property("CONTENT-LENGTH");
+          let n = if d.is_string() { d.string().trim().parse::<usize>().ok() } else { None };
+          match n {
+            Some(n) => n,
+            None => { refuse_head(&mut stream, "400 Bad Request"); return; }
+          }
+        }
+        else { 0 };
+        if max > MAX_FORM_BODY {
+          refuse_head(&mut stream, "413 Payload Too Large");
+          return;
+        }
 
+        let ctstr = if headers.has("CONTENT-TYPE") && headers.get_property("CONTENT-TYPE").is_string() { headers.get_string("CONTENT-TYPE") } else { "".to_string() };
         let s = ctstr.to_lowercase();
         if s.starts_with("multipart/") {
-          // MULTIPART
-
-          panic!("No MIME MULTIPART support yet");
-
-
+          // MULTIPART is not supported by this listener.
+          refuse_head(&mut stream, "415 Unsupported Media Type");
+          return;
         }
-        else {
-          while max > 0 {
-            let mut b = false;
-            let mut buf = vec![];
-            let n = read_until(&mut reader, b'=', &mut buf);
-            max -= n as i64;
-            let mut key = std::str::from_utf8(&buf).unwrap().to_string();
-            if key.ends_with("=") {
-              key = (&key[..n-1]).to_string();
-            }
-
-            buf = vec![];
-            let n = read_until(&mut reader, b'&', &mut buf);
-            max -= n as i64;
-            let mut value = std::str::from_utf8(&buf).unwrap().to_string();
-            if value.ends_with("&") {
-              value = (&value[..n-1]).to_string();
-            }
-            else { b = true; }
-
-            key = key.replace("+"," ");
-            value = value.replace("+"," ");
-            key = hex_decode(key);
-            value = hex_decode(value);
-
-            params.put_string(&key, &value);
-            
-            if b { break; }
+        else if max > 0 {
+          let mut body = vec![0u8; max];
+          if reader.read_exact(&mut body).is_err() {
+            refuse_head(&mut stream, "400 Bad Request");
+            return;
           }
+          parse_urlencoded(&body, &mut params);
         }
       }
     
+      // The WEBSOCKS guard must drop at the end of this block. Bound as
+      // `&mut WEBSOCKS.write().unwrap()` it lived to the end of the request:
+      // the handler ran under the lock, websocket/websocket_read/
+      // websocket_write could never take it, and the decr below deadlocked.
       let stream_id;
-      //unsafe {
-        let x = &mut WEBSOCKS.write().unwrap();
-        let x = x.as_mut().unwrap();
-        stream_id = x.push((stream.try_clone().unwrap(), reader));
-      //}
+      {
+        let mut x = WEBSOCKS.write().unwrap_or_else(|e| e.into_inner());
+        stream_id = x.as_mut().unwrap().push((stream.try_clone().unwrap(), reader));
+      }
       
       let cmd:String;
       if path.contains("?"){
@@ -323,7 +343,7 @@ for stream in listener.incoming() {
 
       //unsafe 
       {
-        let mut x = WEBSOCKS.write().unwrap();
+        let mut x = WEBSOCKS.write().unwrap_or_else(|e| e.into_inner());
         let x = x.as_mut().unwrap();
         x.decr(stream_id);
       }
@@ -441,39 +461,96 @@ for stream in listener.incoming() {
 static START: Once = Once::new();
 pub static WEBSOCKS:RwLock<Option<Heap<(TcpStream, TcpStream)>>> = RwLock::new(None);
 
-fn read_line(reader: &mut TcpStream) -> String {
+// Largest message websocket_read assembles from one frame or a run of
+// fragments - the 16 MiB newbound's own listener allows. The length comes
+// straight off the wire (up to 2^64), so a frame whose declared length would
+// pass the cap is refused with close code 1009 before anything is allocated.
+pub const MAX_WEBSOCKET_MESSAGE: usize = 16 * 1024 * 1024;
+
+// Held while one websocket frame is written, so frames from different threads
+// (websocket_write callers, websocket_read's pongs) never interleave on the
+// wire. Separate from WEBSOCKS: a slow client can hold up other websocket
+// writers, but never the listener or the socket table.
+static WEBSOCKET_WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+// A handle on websocket stream_id. The WEBSOCKS lock is held only for the
+// lookup, and a lock poisoned by an earlier panic is still used.
+pub fn websocket_stream(stream_id: i64) -> TcpStream {
+  let mut heap = WEBSOCKS.write().unwrap_or_else(|e| e.into_inner());
+  let heap = heap.as_mut().expect("HTTP listener not started");
+  heap.get(stream_id as usize).0.try_clone().expect("Websocket stream unavailable")
+}
+
+// Write one FIN frame (opcode + unmasked payload) whole. False if the socket failed.
+pub fn websocket_send(stream: &mut TcpStream, opcode: u8, payload: &[u8]) -> bool {
+  let n = payload.len();
+  let mut frame: Vec<u8> = Vec::with_capacity(n + 10);
+  frame.push(0x80 | (opcode & 0x0f));
+  if n < 126 { frame.push(n as u8); }
+  else if n < 65536 { frame.push(126); frame.extend_from_slice(&(n as u16).to_be_bytes()); }
+  else { frame.push(127); frame.extend_from_slice(&(n as u64).to_be_bytes()); }
+  frame.extend_from_slice(payload);
+  let _guard = WEBSOCKET_WRITE.lock().unwrap_or_else(|e| e.into_inner());
+  stream.write_all(&frame).is_ok() && stream.flush().is_ok()
+}
+
+// Send a close frame with status code (1002 protocol error, 1009 too big) and drop the connection.
+pub fn websocket_fail(stream: &mut TcpStream, code: u16) {
+  let _ = websocket_send(stream, 8, &code.to_be_bytes());
+  let _ = stream.shutdown(std::net::Shutdown::Both);
+}
+
+// Caps on the request head, which is read before anything else.
+pub const MAX_REQUEST_LINE: usize = 1024 * 1024;
+pub const MAX_HEADER_LINE: usize = 16 * 1024;
+pub const MAX_HEADER_COUNT: usize = 100;
+pub const MAX_HEADER_BYTES: usize = 128 * 1024;
+// Cap on a buffered form (urlencoded) body.
+pub const MAX_FORM_BODY: usize = 64 * 1024 * 1024;
+
+// Read one CRLF-terminated line, line ending included. Err once `limit`
+// bytes have been read without the line ending. Bytes map to chars one to
+// one, so a non-UTF-8 byte cannot panic the reader.
+fn read_line_capped<R: Read>(reader: &mut R, limit: usize) -> Result<String, ()> {
   let mut buf = [0];
   let mut line: String = "".to_string();
+  let mut n = 0usize;
   loop {
-    let res = reader.read_exact(&mut buf);
-    if res.is_err() { break; }
-    line = line + &std::str::from_utf8(&buf).unwrap();
+    if n >= limit { return Err(()); }
+    if reader.read_exact(&mut buf).is_err() { break; }
+    n += 1;
+    line.push(buf[0] as char);
     if buf[0] == b'\r' {
-      let res = reader.read_exact(&mut buf);
-      if res.is_err() { break; }
-      line = line + std::str::from_utf8(&buf).unwrap();
+      if reader.read_exact(&mut buf).is_err() { break; }
+      n += 1;
+      line.push(buf[0] as char);
       if buf[0] == b'\n' {
         break;
       }
     }
-    if line.len() >= 4096 { break; } // FIXME - What is an appropriate max HTTP request line length?
   }
-  line
+  Ok(line)
 }
 
-fn read_until(reader: &mut TcpStream, c: u8, bufout: &mut Vec<u8>) -> usize {
-  let mut buf = [0];
-  let mut i = 0;
-  loop {
-    let res = reader.read_exact(&mut buf);
-    if res.is_err() { break; }
-    i += 1;
-    bufout.push(buf[0]);
-    if buf[0] == c {
-      break;
-    }
-    if i >= 4096 { break; } // FIXME - What is an appropriate max HTTP request line length?
+// Answer a request whose head or body was refused; the connection then closes.
+fn refuse_head(stream: &mut TcpStream, status: &str) {
+  let reply = format!("HTTP/1.1 {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", status);
+  let _ = stream.write_all(reply.as_bytes());
+  let _ = stream.flush();
+}
+
+// Parse an application/x-www-form-urlencoded body into params. '+' is a
+// space and %XX escapes are decoded; a pair without '=' has an empty value.
+fn parse_urlencoded(body: &[u8], params: &mut DataObject) {
+  for pair in body.split(|b| *b == b'&') {
+    if pair.is_empty() { continue; }
+    let (k, v) = match pair.iter().position(|b| *b == b'=') {
+      Some(i) => (&pair[..i], &pair[i+1..]),
+      None => (pair, &pair[pair.len()..]),
+    };
+    let key = hex_decode(String::from_utf8_lossy(k).replace("+", " "));
+    let value = hex_decode(String::from_utf8_lossy(v).replace("+", " "));
+    params.put_string(&key, &value);
   }
-  i
 
 }
