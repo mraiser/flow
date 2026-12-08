@@ -22,7 +22,6 @@ use flowlang::rustcmd::{Transform};
 mod cmdinit;
 pub use cmdinit::cmdinit;
 mod api;
-pub static API : crate::api::api = crate::api::new();
 "#);
         if is_ffi {
             let crate_name = crate_src_path.parent().and_then(|p| p.file_name()).and_then(|s| s.to_str()).unwrap_or("unknown_crate").replace("-", "_");
@@ -64,6 +63,16 @@ pub extern "C" fn nb_ffi_contract_{0}() -> *const std::os::raw::c_char {{
             content.push_str(&ffi_content);
         }
         std::fs::write(&lib_rs_path, content).expect("Failed to write default lib.rs for crate.");
+    }
+    else {
+        // A lib.rs scaffolded before 0.3.52 holds the API facade static. The facade is no
+        // longer generated (builder::api), so the line would not compile: take it out. This
+        // is the one edit ever made to an existing lib.rs.
+        super::util::remove_mod_file_content(
+            &lib_rs_path.to_path_buf(),
+            "pub static API : crate::api::api = crate::api::new();",
+            None,
+        );
     }
 
     let cmdinit_rs_path = crate_src_path.join("cmdinit.rs");
@@ -124,7 +133,15 @@ mod tests {
         assert!(lib_rs.contains("flowlang::hotswap::contract_ptr()"));
         assert!(lib_rs.contains("flowlang::mirror((\"data\", (*initializer).ndata_config));"));
 
-        // Scaffolding never rewrites an existing lib.rs.
+        // Scaffolding never rewrites an existing lib.rs...
+        ensure_crate_files_exist(&src, true);
+        assert_eq!(std::fs::read_to_string(src.join("lib.rs")).unwrap(), lib_rs);
+        assert!(!lib_rs.contains("pub static API"), "the API facade static is scaffolded again");
+
+        // ...except to drop the facade static an older scaffold left there.
+        let old = lib_rs.replace("mod api;\n", "mod api;\npub static API : crate::api::api = crate::api::new();\n");
+        assert!(old.contains("pub static API"));
+        std::fs::write(src.join("lib.rs"), &old).unwrap();
         ensure_crate_files_exist(&src, true);
         assert_eq!(std::fs::read_to_string(src.join("lib.rs")).unwrap(), lib_rs);
 

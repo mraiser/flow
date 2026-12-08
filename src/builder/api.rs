@@ -1,28 +1,23 @@
 //! This file will contain the logic for the `rebuild_rust_api` function,
 //! which generates a typed Rust API for all registered commands.
 //!
-//! The generated file carries two shapes of the same API:
+//! The generated file is a module tree of stateless functions
+//! (`api::gudrun::admin::list_jobs(...)`). The struct facade
+//! (`api::new().gudrun.admin.list_jobs(...)`, and the `API` static built from it)
+//! was deprecated in favour of the module tree and is no longer generated
+//! (flowlang 0.3.52): call `crate::api::<lib>::<ctl>::<cmd>(...)`.
 //!
-//! * a module tree of stateless functions (`api::gudrun::admin::list_jobs(...)`)
-//!   — the current form; and
-//! * the original struct facade (`api::new().gudrun.admin.list_jobs(...)`),
-//!   kept one release for migration with `#[deprecated]` on every method.
-//!   Its internal structs are renamed `old_*` because module names and type
-//!   names share a namespace — `pub mod gudrun` and `pub struct gudrun`
-//!   cannot coexist (E0428). Callers never name the internal structs (they
-//!   reach them through field access), so the rename is invisible; only
-//!   `struct api`, `new()`, and the field names are public surface, and those
-//!   are unchanged and deliberately NOT deprecated — generated `lib.rs` files
-//!   hold `pub static API: api = new();`, and deprecating the type or the
-//!   constructor would warn on lines users don't own. Method call sites are
-//!   user code, so the methods carry the deprecation.
+//! A generated function runs its command through `RustCmd::call`: when the
+//! callee fails (a panic, a missing parameter), the function panics with the
+//! callee's own message, which the calling command's wrapper catches - so the
+//! message reaches the outermost caller unchanged instead of being returned as
+//! a value or lost in a type mismatch.
 //!
 //! Every reference to a dependency crate in generated code is `::`-anchored
 //! (`::flowlang::rustcmd::RustCmd`, `use ::ndata::...`). This is load-bearing:
 //! a library named `flowlang` exists in most stores, so the generated
 //! `pub mod flowlang` (previously `pub struct flowlang`) shadows the bare
-//! crate path — the struct form failed with E0223, and a glob import of the
-//! module form resolves `flowlang::rustcmd` into the generated module (E0433).
+//! crate path — a glob import of the module form resolves `flowlang::rustcmd` into the generated module (E0433).
 //! A leading `::` can only mean the crate.
 
 use std::collections::HashSet;
@@ -85,18 +80,10 @@ pub(crate) fn rebuild_rust_api() {
 /// the result; `rebuild_rust_api` is this plus the write-to-sub-crates loop.
 pub fn generate_api_code(store: &DataStore, lib_names: &[String]) -> String {
     let mut modules = String::new();
-    let mut wrapper_structs = String::new();
-    let mut lib_structs = String::new();
-    let mut api_fields = String::new();
-    let mut api_init = String::new();
-    let mut impls = String::new();
 
     for lib_name in lib_names {
         let safe_lib = lib_name.replace("-", "_");
         modules.push_str(&format!("pub mod {} {{\n", safe_lib));
-        api_fields.push_str(&format!("    pub {}: old_{},\n", safe_lib, safe_lib));
-        api_init.push_str(&format!("        {}: old_{} {{\n", safe_lib, safe_lib));
-        lib_structs.push_str(&format!("pub struct old_{} {{\n", safe_lib));
 
         let controls_data = store.get_data(lib_name, "controls");
         let list = controls_data.get_object("data").get_array("list");
@@ -109,11 +96,6 @@ pub fn generate_api_code(store: &DataStore, lib_names: &[String]) -> String {
             if !store.exists(lib_name, &ctl_id) {
                 continue;
             }
-
-            let struct_name = format!("old_{}_{}", safe_lib, safe_ctl);
-            api_init.push_str(&format!("            {}: {} {{}},\n", safe_ctl, struct_name));
-            lib_structs.push_str(&format!("    pub {}: {},\n", safe_ctl, struct_name));
-            wrapper_structs.push_str(&format!("pub struct {} {{}}\n", struct_name));
 
             // A record store.get_data cannot parse (e.g. ndata 0.3.16's json
             // parser rejects every negative number — a scene facet with
@@ -151,43 +133,17 @@ pub fn generate_api_code(store: &DataStore, lib_names: &[String]) -> String {
                         method_prefix, psuffix, pname, amp, pname));
                 }
                 modules.push_str(&format!(
-                    "            ::flowlang::rustcmd::RustCmd::new(\"{}\").execute(d).expect(\"Rust command execution failed\").get_{}(\"a\")\n        }}\n\n",
+                    "            ::flowlang::rustcmd::RustCmd::call(\"{}\", d).get_{}(\"a\")\n        }}\n\n",
                     cmd.impl_id, cmd.return_suffix));
             }
             modules.push_str("    }\n");
 
-            // ---- deprecated facade half: methods delegate to the module fns ----
-            if !commands.is_empty() {
-                impls.push_str(&format!("impl {} {{\n", struct_name));
-                for cmd in &commands {
-                    let params_sig = cmd.params.iter()
-                        .map(|(n, t, _)| format!(", {}: {}", n, t))
-                        .collect::<String>();
-                    let args = cmd.params.iter()
-                        .map(|(n, _, _)| n.as_str())
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    impls.push_str(&format!(
-                        "    #[deprecated(note = \"use api::{}::{}::{} instead\")]\n",
-                        safe_lib, safe_ctl, cmd.name));
-                    impls.push_str(&format!("    pub fn {}(&self{}) -> {} {{\n",
-                        cmd.name, params_sig, cmd.return_rust_type));
-                    impls.push_str(&format!("        self::{}::{}::{}({})\n    }}\n",
-                        safe_lib, safe_ctl, cmd.name, args));
-                }
-                impls.push_str("}\n");
-            }
         }
 
         modules.push_str("}\n\n");
-        api_init.push_str("        },\n");
-        lib_structs.push_str("}\n");
     }
 
-    format!(
-        "{}{}{}{}pub struct api {{\n{}}}\n\npub const fn new() -> api {{\n    api {{\n{}    }}\n}}\n\n{}",
-        HEADER, modules, wrapper_structs, lib_structs, api_fields, api_init, impls
-    )
+    format!("{}{}", HEADER, modules)
 }
 
 const HEADER: &str = r#"#![allow(non_camel_case_types, unused_variables, unused_imports, dead_code)]
@@ -254,18 +210,16 @@ mod tests {
     }
 
     #[test]
-    fn api_output_has_both_halves_and_anchored_paths() {
+    fn api_output_is_a_module_tree_with_anchored_paths() {
         let src = generated_for_this_repo();
 
-        // module half and facade half both present
         assert!(src.contains("pub mod flowlang {"), "module tree missing");
-        assert!(src.contains("pub struct api {"), "facade struct missing");
-        assert!(src.contains("pub const fn new() -> api {"), "facade constructor missing");
-
-        // facade internals renamed: nothing may claim the module names
-        assert!(src.contains("pub struct old_flowlang {"), "renamed lib struct missing");
-        assert!(!src.contains("pub struct flowlang"),
-                "bare `pub struct flowlang` collides with `pub mod flowlang` (E0428)");
+        // the struct facade is gone
+        assert!(!src.contains("pub struct") && !src.contains("pub const fn new()") && !src.contains("old_"),
+                "the deprecated facade is still generated");
+        // a callee's failure re-panics with its message instead of an opaque expect
+        assert!(src.contains("::flowlang::rustcmd::RustCmd::call("), "functions do not go through RustCmd::call");
+        assert!(!src.contains(".expect("), "an expect would replace the callee's message");
 
         // every dependency-crate path is ::-anchored; a bare `flowlang::` or
         // `ndata::` path resolves into the generated items instead (E0223/E0433)
@@ -280,9 +234,6 @@ mod tests {
         }
         assert!(!src.contains("use super::super::*"),
                 "glob import would pull generated modules over the extern crates");
-
-        // deprecation lands on methods, naming the replacement path
-        assert!(src.contains("#[deprecated(note = \"use api::flowlang::http::hex_encode instead\")]"));
 
         // a known command appears as a plain function with its real signature
         assert!(src.contains("pub fn hex_encode(a: String) -> String {"));

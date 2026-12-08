@@ -227,12 +227,14 @@ fn command_result_uses_the_rust_envelope() {
 }
 
 #[test]
-fn missing_parameter_is_an_err_envelope() {
+fn missing_parameter_is_an_err() {
+  // 0.3.52: a failed command is Err, never a value under `a` (tests/command_contract.rs).
   init();
-  let r = Command::lookup("testflow", "testflow", "test_python").execute(DataObject::new()).unwrap();
-  let a = r.get_object("a");
-  assert_eq!(a.get_string("status"), "err");
-  assert_eq!(a.get_string("msg"), "missing required parameter: a");
+  let e = Command::lookup("testflow", "testflow", "test_python").execute(DataObject::new()).expect_err("a missing parameter is a failure");
+  assert_eq!(e.to_string(), "missing required parameter: a");
+  let env = e.to_envelope();
+  assert_eq!(env.get_string("status"), "err");
+  assert_eq!(env.get_string("msg"), "missing required parameter: a");
 }
 
 #[test]

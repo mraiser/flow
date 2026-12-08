@@ -94,7 +94,7 @@ use tokio::sync::mpsc;
 
 use crate::callapi::{resolve_command, run_command, CallFailure};
 use crate::code::CodeException;
-use crate::pycmd::{err_envelope, ok_envelope, Value};
+use crate::pycmd::{ok_envelope, Value};
 use crate::DataStore;
 
 pub use crate::builder::javascript::{is_identifier, uses_await, Bundle, BundleError, JsSource, Layout};
@@ -180,15 +180,17 @@ impl JSCmd {
   pub fn execute(&self, args: DataObject) -> Result<DataObject, CodeException> {
     let call = match JSCmd::prepare(&self.lib, &self.id, args) {
       Ok(c) => c,
-      Err(msg) => return Ok(err_envelope(&msg)),
+      Err(msg) => return Err(CodeException::command(&msg)),
     };
-    Ok(match run(&call) {
-      Ok(envelope) => envelope,
+    // A failure is Err, like a failed Rust command's (rustcmd::RustCmd::execute): never a
+    // value under `a` that a caller could take for the command's return.
+    match run(&call) {
+      Ok(envelope) => Ok(envelope),
       Err(msg) => {
         eprintln!("JavaScript command {} failed: {}", call.label, msg);
-        err_envelope(&msg)
+        Err(CodeException::command(&msg))
       }
-    })
+    }
   }
 
   /// True when the command's records exist and carry a body.
