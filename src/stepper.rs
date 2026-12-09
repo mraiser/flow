@@ -507,7 +507,9 @@ fn op_body(op: &DataObject, in1: DataObject) -> Result<(DataObject, bool), Fault
   if typ == "primitive" {
     let a = in1.clone(); let vv = v.clone();
     match panic::catch_unwind(panic::AssertUnwindSafe(move || Primitive::new(&vv).execute(a))) {
-      Ok(o) => { out = o; }
+      // a primitive that FAILED (its wrapper's guard caught a panic or a missing input) fails
+      // the op like a failed command: b = false and an empty result, never an error object as a value
+      Ok(o) => { if crate::rustcmd::failure_of(&o).is_some() { b = false; } else { out = o; } }
       Err(p) => { return Err(fault("panic", format!("primitive '{}' panicked: {}", v, panic_text(&p)))); }
     }
   } else if typ == "local" {

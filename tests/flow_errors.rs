@@ -58,6 +58,14 @@ fn outer_body() -> String {
     "cons":[{{"src":[-1,"vs"],"dest":[0,"v"]}}]}}"#, n = N, l = L, p = P, inner = check_body())
 }
 
+/// One primitive op, `length`, whose input is whatever `v` is: a number makes the primitive
+/// itself fail (it is neither a string nor an array). `cond` is the op's condition, or "".
+fn length_body(cond: &str) -> String {
+  format!(r#"{{"input":{{"v":{n}}},"output":{{"r":{n}}},"cmds":[
+    {{"type":"primitive","name":"length","in":{{"a":{n}}},"out":{{"a":{n}}},{p}{cond}}}],
+    "cons":[{{"src":[-1,"v"],"dest":[0,"a"]}},{{"src":[0,"a"],"dest":[-2,"r"]}}]}}"#, n = N, p = P, cond = cond)
+}
+
 /// A wire cycle (I-2): op 0 waits for op 1 and op 1 for op 0, so the case can never finish.
 fn stuck_body() -> String {
   format!(r#"{{"input":{{}},"output":{{"r":{n}}},"cmds":[
@@ -85,6 +93,21 @@ fn flow_errors() {
   check(e.msg == "op 1: list input 'b' is not an array", format!("msg (the stepper's text): {}", e.msg));
   let want = "flow failed (panic) at op 0 local \"sums\" (iteration 2) > op 1 primitive \"+\": list input 'b' is not an array";
   check(e.to_string() == want, format!("one line:\n  got:  {}\n  want: {}", e, want));
+
+  // 1b. A primitive that FAILS (flowlang 0.3.52): never an error object wired on as a value.
+  // The op fails (b = false, empty result); its fail rule gets the primitive's message as
+  // the cause, and without a rule the wire that reads the missing output reports it.
+  let ok = run(&length_body(""), r#"{"v":"four"}"#);
+  check(ok.as_ref().map(|o| o.to_string()).unwrap_or_default() == r#"{"r":4}"#, format!("length: {:?}", ok.map(|o| o.to_string())));
+  let e = failure(&length_body(r#","condition":{"rule":"fail","value":false}"#), r#"{"v":5}"#);
+  check(e.code == "fail", format!("failed primitive, fail rule: {}", e));
+  let cause = e.cause.as_ref().unwrap_or_else(|| loud(format!("failed primitive: no cause: {}", e)));
+  check(cause.code == "command" && !cause.msg.is_empty() && cause.at.len() == 1 && cause.at[0].op_name == "length", format!("failed primitive cause: {:?}", cause));
+  check(e.to_string().starts_with("flow failed (fail) at op 0 primitive \"length\": its fail rule fired; because flow failed (command) at op 0 primitive \"length\": "), format!("failed primitive line: {}", e));
+  let e = failure(&length_body(""), r#"{"v":5}"#);
+  check(e.code == "absent-output", format!("failed primitive, no rule: {}", e));
+  let cause = e.cause.as_ref().unwrap_or_else(|| loud(format!("failed primitive, no rule: no cause: {}", e)));
+  check(cause.code == "command" && cause.at.len() == 1 && cause.at[0].op_name == "length", format!("absent-output cause: {:?}", cause));
 
   // 2. A fail rule re-raising a nested fail rule: the cause says why.
   let ok = run(&check_body(), r#"{"v":"ok"}"#);
