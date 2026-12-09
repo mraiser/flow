@@ -56,8 +56,11 @@ impl Lib {
 }
 
 fn run(lib: &str, ctl: &str, cmd: &str, args: Value) -> Value {
-  let r = Command::lookup(lib, ctl, cmd).execute(DataObject::from_string(&args.to_string())).unwrap();
-  serde_json::from_str::<Value>(&r.to_string()).unwrap()["a"].clone()
+  // A failed command is Err (flowlang 0.3.52); the helpers below read it as {status: err, msg}.
+  match Command::lookup(lib, ctl, cmd).execute(DataObject::from_string(&args.to_string())) {
+    Ok(r) => serde_json::from_str::<Value>(&r.to_string()).unwrap()["a"].clone(),
+    Err(e) => json!({"status": "err", "msg": e.to_string()}),
+  }
 }
 
 fn value(lib: &str, ctl: &str, cmd: &str, args: Value) -> Value {

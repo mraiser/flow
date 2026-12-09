@@ -65,14 +65,12 @@ fn records_under_both_language_tags() {
   let r = Command::lookup("jl", "tools", "add").execute(args).unwrap();
   assert_eq!(r.to_string(), r#"{"a":420}"#);
 
-  // A declared param missing from the call is an error, in the envelope.
-  let r = Command::new("jl", "cmd2").execute(DataObject::new()).unwrap();
-  assert_eq!(r.get_object("a").get_string("status"), "err");
-  assert_eq!(r.get_object("a").get_string("msg"), "missing required parameter: a");
+  // A declared param missing from the call is a failure: Err, never a value under `a`.
+  let e = Command::new("jl", "cmd2").execute(DataObject::new()).unwrap_err().to_string();
+  assert_eq!(e, "missing required parameter: a");
 
-  let r = Command::new("jl", "cmd3").execute(DataObject::new()).unwrap();
-  assert_eq!(r.get_object("a").get_string("status"), "err");
-  assert!(r.get_object("a").get_string("msg").contains("has no JavaScript body"), "{}", r.to_string());
+  let e = Command::new("jl", "cmd3").execute(DataObject::new()).unwrap_err().to_string();
+  assert!(e.contains("has no JavaScript body"), "{}", e);
 
   let mut args = DataObject::new();
   args.put_int("a", 21);
@@ -85,8 +83,7 @@ fn records_under_both_language_tags() {
   assert_eq!(r.to_string(), r#"{"a":3}"#);
 
   // A callee's exception is the caller's error, with the callee's frame.
-  let r = Command::new("jl", "cmd8").execute(DataObject::new()).unwrap();
-  let msg = r.get_object("a").get_string("msg");
+  let msg = Command::new("jl", "cmd8").execute(DataObject::new()).unwrap_err().to_string();
   assert!(msg.contains("inner") && msg.contains("flowlang:jl/tools/thrower.js:2:"), "{}", msg);
 
   // A Rust caller's object, through JavaScript to JavaScript and back.

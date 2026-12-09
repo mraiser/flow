@@ -57,24 +57,17 @@ impl Store {
   }
 }
 
-fn call(id: &str, args: &str) -> DataObject {
-  Command::new("jm", id).execute(DataObject::from_string(args)).unwrap()
+// A failed command is Err (flowlang 0.3.52), never a value under `a`.
+fn call(id: &str, args: &str) -> Result<DataObject, String> {
+  Command::new("jm", id).execute(DataObject::from_string(args)).map_err(|e| e.to_string())
 }
 
 fn value(id: &str, args: &str) -> String {
-  let r = call(id, args);
-  if let Ok(ndata::data::Data::DObject(_)) = r.try_get_property("a") {
-    let a = r.get_object("a");
-    if a.has("status") && a.get_string("status") == "err" { panic!("{} failed: {}", id, a.get_string("msg")); }
-  }
-  r.to_string()
+  match call(id, args) { Ok(r) => r.to_string(), Err(e) => panic!("{} failed: {}", id, e) }
 }
 
 fn error(id: &str, args: &str) -> String {
-  let r = call(id, args);
-  let a = r.get_object("a");
-  assert_eq!(a.get_string("status"), "err", "{}", r.to_string());
-  a.get_string("msg")
+  match call(id, args) { Ok(r) => panic!("{} did not fail: {}", id, r.to_string()), Err(e) => e }
 }
 
 fn problems(r: &DataObject) -> Vec<(String, String, String)> {
