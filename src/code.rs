@@ -23,6 +23,13 @@ impl std::fmt::Display for CodeException {
 }
 
 impl CodeException {
+  /// A command that failed outside any flow: a panic in a Rust, Python or JavaScript command,
+  /// a missing parameter. `to_string()` is `msg` alone and `to_envelope()` is
+  /// `{"status": "err", "msg": msg}`.
+  pub fn command(msg: &str) -> CodeException {
+    CodeException::Fail(FlowError { code: "command".to_string(), msg: msg.to_string(), at: Vec::new(), cause: None })
+  }
+
   /// The error response a caller hands back for this failure:
   /// `{"status": "err", "msg": <one line>, "flow_error": <FlowError::to_data>}`.
   pub fn to_envelope(&self) -> DataObject {
@@ -68,6 +75,8 @@ pub struct FlowSite {
 /// - "panic": a primitive, command or literal failed, or the graph is malformed.
 /// - "depth": frames nested more than 64 deep.
 /// - "budget": the run took more than its step budget.
+/// - "command": not a flow at all: a Rust, Python or JavaScript command failed (a panic, a
+///   missing parameter). `at` is empty and `msg` is the command's own message.
 #[derive(PartialEq, Debug, Clone)]
 pub struct FlowError {
   pub code: String,
@@ -144,14 +153,18 @@ impl FlowError {
     let mut o = DataObject::new();
     o.put_string("status", "err");
     o.put_string("msg", &self.to_string());
-    o.put_object("flow_error", self.to_data());
+    if !self.is_command() { o.put_object("flow_error", self.to_data()); }
     o
   }
+
+  /// A command's own failure (see `CodeException::command`), not a flow's.
+  pub fn is_command(&self) -> bool { self.code == "command" && self.at.is_empty() }
 }
 
 /// One line: `flow failed (<code>) at <location>: <msg>[; because <cause>]`.
 impl std::fmt::Display for FlowError {
   fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    if self.is_command() { return write!(f, "{}", self.msg); }
     write!(f, "flow failed ({})", self.code)?;
     if !self.at.is_empty() { write!(f, " at {}", self.location())?; }
     write!(f, ": {}", self.detail())?;

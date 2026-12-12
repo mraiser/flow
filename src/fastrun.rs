@@ -229,6 +229,9 @@ struct St {
   pending: Option<(String, usize)>,
   /// the failed local or flow command behind the pending `fail` rule, if one caused it
   fail_cause: Option<FlowError>,
+  /// every op of this case that FAILED so far (a failed frame, primitive or native command),
+  /// with its failure: the cause of an `absent-output` when a wire then reads its empty result
+  op_fails: Vec<(usize, FlowError)>,
 }
 
 impl St {
@@ -246,7 +249,7 @@ impl St {
     let mut st = St {
       wires: vec![false; c.cons.len()], syncs: vec![false; c.syncs.len()], done: vec![false; n],
       inputs, dlv, ndlv, results: vec![None; n], prio: Vec::new(),
-      cur_wire: true, cur_k: 0, pending: None, fail_cause: None,
+      cur_wire: true, cur_k: 0, pending: None, fail_cause: None, op_fails: Vec::new(),
     };
     // case-start rule: no awaited input AND no incoming synchro, in index order
     st.prio = (0..n).filter(|&i| st.op_ready(c, i)).collect();
@@ -391,16 +394,22 @@ fn resolve<'a>(ctx: &mut Ctx, op: &'a COp) -> Result<Body<'a>, Fault> {
   }
 }
 
-/// One evaluation of an op body that opens no frame (the stepper's `op_body`).
-fn op_body(op: &COp, body: Body, in1: DataObject) -> Result<(DataObject, bool), Fault> {
+/// One evaluation of an op body that opens no frame (the stepper's `op_body`). The third value
+/// is the failure of a primitive or native command that FAILED (b = false, empty result): the
+/// cause of the op's `fail` rule, should it fire.
+fn op_body(op: &COp, body: Body, in1: DataObject) -> Result<(DataObject, bool, Option<FlowError>), Fault> {
   let v = &op.name;
   let mut out = DataObject::new();
   let mut b = true;
+  let mut failed: Option<FlowError> = None;
   match op.typ {
     OpType::Primitive => {
       let f = match op.prim { Some(f) => f, None => return Err(fault("panic", format!("primitive '{}' panicked: No such primitive {}", v, v))) };
       match panic::catch_unwind(panic::AssertUnwindSafe(move || f(in1))) {
-        Ok(o) => { out = o; }
+        Ok(o) => match crate::rustcmd::failure_of(&o) {
+          Some(m) => { b = false; failed = Some(fatal("command", m)); }
+          None => { out = o; }
+        },
         Err(p) => return Err(fault("panic", format!("primitive '{}' panicked: {}", v, panic_text(&p)))),
       }
     }
@@ -431,7 +440,7 @@ fn op_body(op: &COp, body: Body, in1: DataObject) -> Result<(DataObject, bool), 
       let s2 = &*sub; let p2 = params.clone();
       let res = match panic::catch_unwind(panic::AssertUnwindSafe(move || s2.execute(p2))) {
         Ok(Ok(o)) => Some(o),
-        Ok(Err(_)) => None,
+        Ok(Err(e)) => { if let CodeException::Fail(fe) = e { failed = Some(fe); } None }
         Err(p) => return Err(fault("panic", format!("command '{}' panicked: {}", cmdstr, panic_text(&p)))),
       };
       match res {
@@ -455,7 +464,7 @@ fn op_body(op: &COp, body: Body, in1: DataObject) -> Result<(DataObject, bool), 
     OpType::Undefined => {}
     OpType::Other => return Err(fault("panic", format!("op type '{}' is unknown", op.type_name))),
   }
-  Ok((out, b))
+  Ok((out, b, failed))
 }
 
 /// A closed frame's result as the op's result: fail = b false + EMPTY result; a command's outputs map by name (map_outputs).
@@ -540,6 +549,7 @@ fn run_op(ctx: &mut Ctx, c: &CCase, st: &mut St, i: usize, frame_finish: &mut bo
   match run_op_inner(ctx, c, st, i, frame_finish, depth, cidx, &mut iter, &mut cause) {
     Err(mut e) => { e.within(site(c, cidx, Some(i), iter)); Err(e) }
     Ok(()) => {
+      if let Some(f) = &cause { st.op_fails.push((i, f.clone())); }
       if matches!(&st.pending, Some((r, j)) if r == "fail" && *j == i) { st.fail_cause = cause; }
       Ok(())
     }
@@ -570,7 +580,11 @@ fn run_op_inner(ctx: &mut Ctx, c: &CCase, st: &mut St, i: usize, frame_finish: &
         let (res, b, _) = closing_result(op, &spec, child).map_err(at_op(i))?;
         (res, b)
       }
-      body => op_body(op, body, in1).map_err(at_op(i))?,
+      body => {
+        let (r, b, failed) = op_body(op, body, in1).map_err(at_op(i))?;
+        *cause = failed.map(|mut e| { e.within(site(c, cidx, Some(i), None)); e });
+        (r, b)
+      }
     };
     let mut ffin = false;
     let rule = condition(op, b, &mut ffin);
@@ -604,7 +618,11 @@ fn run_op_inner(ctx: &mut Ctx, c: &CCase, st: &mut St, i: usize, frame_finish: &
         *cause = child_cause(&child, c, cidx, i, *iter);
         closing_result(op, &spec, child).map_err(at_op(i))?
       }
-      body => { let (r, b) = op_body(op, body, in3).map_err(at_op(i))?; (r, b, false) }
+      body => {
+        let (r, b, failed) = op_body(op, body, in3).map_err(at_op(i))?;
+        *cause = failed.map(|mut e| { e.within(site(c, cidx, Some(i), *iter)); e });
+        (r, b, false)
+      }
     };
     if after_iter(st, op, loop_out, i, &mut it, res, b, fin, frame_finish)? { return Ok(()); }
     *iter = Some(it.iters);
@@ -656,7 +674,16 @@ fn run_frame(ctx: &mut Ctx, chain: &CCase, args: DataObject, depth: usize) -> Re
         }
         Some(Pick::Wire(k)) => {
           ctx.step().map_err(|e| in_case(e, case, cidx, None))?;
-          st.deliver(case, k, &args, &mut out).map_err(|e| in_case(e, case, cidx, None))?;
+          if let Err(e) = st.deliver(case, k, &args, &mut out) {
+            let mut e = in_case(e, case, cidx, None);
+            // reading the empty result of an op that failed: say why it failed. Set after
+            // `in_case`, because the cause already carries its own op's site.
+            if e.code == "absent-output" {
+              let si = case.cons[k].si as i64;
+              if let Some((_, f)) = st.op_fails.iter().rev().find(|(j, _)| *j as i64 == si) { e.cause = Some(Box::new(f.clone())); }
+            }
+            return Err(e);
+          }
         }
         Some(Pick::Sync(k)) => { ctx.step().map_err(|e| in_case(e, case, cidx, None))?; st.fire_sync(case, k); }
         Some(Pick::Op(i)) => { run_op(ctx, case, &mut st, i, &mut finish, depth, cidx)?; }

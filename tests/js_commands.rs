@@ -4,7 +4,7 @@
 //!   cargo test --features=javascript_runtime --test js_commands
 //!
 //! A JavaScript command must look exactly like a Rust or Python command to
-//! its callers: `{"a": value}` on success, `{"a": {"status": "err", "msg"}}`
+//! its callers: `{"a": value}` on success, `Err` carrying the message
 //! on failure. Before, it returned `{"status", "msg"|"data"}`, ran a V8
 //! isolate shared across threads behind `unsafe impl Send`, and a single
 //! syntax error poisoned the engine's lock so every later call panicked.

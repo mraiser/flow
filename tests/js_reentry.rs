@@ -154,8 +154,7 @@ fn javascript_through_rust_to_javascript() {
   // An inner command that never returns is stopped at the outer call's time
   // limit; the Rust command between them is let go, and the engine carries on.
   flowlang::jscmd::set_default_timeout(Some(std::time::Duration::from_millis(300)));
-  let r = Command::lookup("jr", "tools", "via_spin").execute(DataObject::new()).unwrap();
-  let msg = r.get_object("a").get_string("msg");
+  let msg = Command::lookup("jr", "tools", "via_spin").execute(DataObject::new()).unwrap_err().to_string();
   assert!(msg.contains("jr:tools:via_spin timed out after 300 ms"), "{}", msg);
   flowlang::jscmd::set_default_timeout(None);
   assert_eq!(run("fine", DataObject::new()), v(r#""fine""#));

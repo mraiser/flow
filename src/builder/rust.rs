@@ -44,6 +44,7 @@ pub(crate) fn build_rust_command(
     rust_meta.put_string("lib", lib_name);
     rust_meta.put_string("ctl", control_name);
     rust_meta.put_string("cmd", command_name);
+    rust_meta.put_string("flowlang_path", flowlang_path_for(lib_name, store));
 
     let command_and_control_output_path = output_path.join(lib_name).join(control_name);
 
@@ -66,6 +67,17 @@ pub(crate) fn build_rust_command(
     }
 
     artifact_changed
+}
+
+/// How generated code names the flowlang crate. `::flowlang` everywhere (the leading `::` can
+/// only mean the crate, even beside a library module named `flowlang`), except for a library
+/// built into the flowlang crate itself (root "." in the flowlang checkout), where it is `crate`.
+fn flowlang_path_for(lib_name: &str, store: &DataStore) -> &'static str {
+    let (root, _) = super::util::get_crate_info(&store.lib_info(lib_name));
+    if root != "." { return "::flowlang"; }
+    let manifest = read_to_string(super::util::get_project_top_level_path().join("Cargo.toml")).unwrap_or_default();
+    let own = manifest.lines().any(|l| l.replace(' ', "") == "name=\"flowlang\"");
+    if own { "crate" } else { "::flowlang" }
 }
 
 /// Generates and writes the Rust source file for a command.
@@ -154,6 +166,7 @@ fn generate_rust_source_from_meta(meta: DataObject, user_code: &str) -> String {
     if ["DataArray", "DataBytes", "Data"].contains(&rust_return_type) {
         wrapper_ndata_types_needed.insert(rust_return_type.to_string());
     }
+    let rust_return_type = rust_return_type.to_string();
 
     let ndata_types_to_import = [
         ("DataArray", "ndata::dataarray"),
@@ -174,88 +187,30 @@ fn generate_rust_source_from_meta(meta: DataObject, user_code: &str) -> String {
     src.push_str(&user_provided_imports);
     src.push('\n');
 
-    // Generate the `execute` wrapper function
-    let execute_param_name = if params_array.len() == 0 { "_" } else { "o" };
-    src.push_str(&format!("pub fn execute({}: DataObject) -> DataObject {{\n", execute_param_name));
-
+    // Generate the `execute` wrapper function. Everything that used to be spelled out here -
+    // the parameter presence check, the catch_unwind, the panic message, packing the return
+    // value under `a` - lives in `flowlang::rustcmd::guard`. guard is generic, so it is
+    // compiled into THIS crate: in a hot-loaded dylib the catch still happens inside the
+    // dylib, and no panic unwinds across the FFI boundary ("Rust cannot catch foreign
+    // exceptions, aborting"). Extraction runs inside the guard's closure, so a missing
+    // parameter or a wrong TYPE (get_int on a string, say) is a failure result, not an abort.
     let (param_extraction_code, function_call_args, user_fn_param_defs) =
         generate_rust_invoke_parts(params_array.clone());
-    let return_packaging_code = generate_rust_return_packaging(&rust_return_type);
-
-    src.push_str("    use std::panic;\n");
-
-    // Declared params are validated BEFORE anything reads them. DataObject's
-    // get_* panics on a missing key, and this wrapper is compiled into a
-    // hot-loaded dylib, so that panic unwinds across an FFI boundary where
-    // Rust cannot catch it: "fatal runtime error: Rust cannot catch foreign
-    // exceptions, aborting". A caller omitting one param therefore killed the
-    // whole process, not just its own request.
-    if params_array.len() > 0 {
-        let names: Vec<String> = params_array
-            .objects()
-            .iter()
-            .map(|p| format!("\"{}\"", p.object().get_string("name")))
-            .collect();
-        src.push_str(&format!("    for p in [{}] {{\n", names.join(", ")));
-        src.push_str("        if !o.has(p) {\n");
-        src.push_str("            let mut e = DataObject::new();\n");
-        src.push_str("            e.put_string(\"status\", \"err\");\n");
-        src.push_str("            e.put_string(\"msg\", &format!(\"missing required parameter: {}\", p));\n");
-        src.push_str("            let mut result_obj = DataObject::new();\n");
-        src.push_str("            result_obj.put_object(\"a\", e);\n");
-        src.push_str("            return result_obj;\n");
-        src.push_str("        }\n");
-        src.push_str("    }\n");
-    }
-
-    // Extraction moves INSIDE the guard as well, so a wrong TYPE (get_int on a
-    // string, say) is caught rather than aborting. AssertUnwindSafe because
-    // DataObject is a handle into the global store, which the command body
-    // already mutates under this same catch_unwind.
-    src.push_str("    let ax = panic::catch_unwind(panic::AssertUnwindSafe(|| {\n");
+    let flowlang_path = if meta.has("flowlang_path") { meta.get_string("flowlang_path") } else { "::flowlang".to_string() };
+    let names: Vec<String> = params_array
+        .objects()
+        .iter()
+        .map(|p| format!("\"{}\"", p.object().get_string("name")))
+        .collect();
+    src.push_str("pub fn execute(o: DataObject) -> DataObject {\n");
+    src.push_str(&format!("    {}::rustcmd::guard(&o, &[{}], || {{\n", flowlang_path, names.join(", ")));
     for line in param_extraction_code.lines() {
         src.push_str("    ");
         src.push_str(line);
         src.push('\n');
     }
     src.push_str(&format!("        {}({})\n", command_name, function_call_args));
-    src.push_str("    }));\n");
-
-    src.push_str(r#"    match ax {
-        Ok(ax) => {
-            let mut result_obj = DataObject::new();
-"#);
-
-    // Inject the dynamically generated packaging code inside the Ok branch
-    src.push_str(&return_packaging_code);
-
-    src.push_str(r#"            result_obj
-        }
-        Err(err) => {
-            let mut err_obj = DataObject::new();
-            err_obj.put_string("status", "err");
-
-            let msg = if let Some(s) = err.downcast_ref::<&str>() {
-                s.to_string()
-            } else if let Some(s) = err.downcast_ref::<String>() {
-                s.clone()
-            } else {
-                "Unknown panic occurred".to_string()
-            };
-
-            err_obj.put_string("msg", &msg);
-            // Wrapped in the same `a` envelope a successful return uses.
-            // Unwrapped, callers that unpack the envelope (newbound's
-            // format_result, for one) report an opaque 500 — "Not an object:
-            // DString(\"err\")" — instead of this message.
-            let mut result_obj = DataObject::new();
-            result_obj.put_object("a", err_obj);
-            result_obj
-        }
-    }
-}
-
-"#);
+    src.push_str("    })\n}\n\n");
 
     // Append the user's actual function code
     src.push_str(&format!("pub fn {}({}) -> {} {{\n", command_name, user_fn_param_defs, rust_return_type));
@@ -295,29 +250,6 @@ fn generate_rust_invoke_parts(params: DataArray) -> (String, String, String) {
     (param_extraction_code, function_call_args, user_fn_param_defs)
 }
 
-/// Generates the code snippet for packaging the return value into a `DataObject`.
-fn generate_rust_return_packaging(rust_return_type: &str) -> String {
-    if rust_return_type == "Data" {
-        "    result_obj.set_property(\"a\", ax);\n".to_string()
-    } else {
-        let putter_suffix = match rust_return_type {
-            "String" => "string(\"a\", &ax)",
-            "f64" => "float(\"a\", ax)",
-            "i64" => "int(\"a\", ax)",
-            "bool" => "boolean(\"a\", ax)",
-            "DataObject" => "object(\"a\", ax)",
-            "DataArray" => "array(\"a\", ax)",
-            "DataBytes" => "bytes(\"a\", ax)",
-            _ => {
-                eprintln!("Warning: Unhandled Rust return type for packaging: {}", rust_return_type);
-                // The `Data` type is needed for this fallback case.
-                "property(\"a\", ndata::data::Data::from(ax))"
-            }
-        };
-        format!("    result_obj.put_{};\n", putter_suffix)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -347,20 +279,18 @@ mod tests {
 
         let src = generate_rust_source_from_meta(meta, "String::new()");
 
-        // every declared param is checked for presence, with a clear message
-        for n in ["lib", "ctl", "name", "author"] {
-            assert!(src.contains(&format!("\"{}\"", n)), "param {} not checked", n);
-        }
-        assert!(src.contains("missing required parameter"),
-                "no presence check emitted:\n{}", src);
+        // every declared param is handed to the guard for its presence check
+        assert!(src.contains("::flowlang::rustcmd::guard(&o, &[\"lib\", \"ctl\", \"name\", \"author\"], || {"),
+                "no guard call emitted:\n{}", src);
 
         // and nothing is READ before the guard opens
-        let guard = src.find("catch_unwind").expect("no catch_unwind emitted");
+        let guard = src.find("rustcmd::guard").expect("no guard emitted");
         let first_get = src.find("o.get_string(\"lib\")").expect("no extraction emitted");
         assert!(first_get > guard,
-                "params are extracted BEFORE the panic guard — a missing key \
+                "params are extracted BEFORE the panic guard - a missing key \
                  would abort the process:\n{}", src);
-        assert!(src.contains("AssertUnwindSafe"),
-                "extraction inside the guard needs AssertUnwindSafe:\n{}", src);
+        // the wrapper no longer spells out the catch or the packaging itself
+        assert!(!src.contains("catch_unwind") && !src.contains("result_obj"),
+                "wrapper boilerplate is back:\n{}", src);
     }
 }

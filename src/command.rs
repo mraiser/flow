@@ -246,6 +246,74 @@ impl Command {
     panic!("Language not supported: {:?}", &self.src);
   }
   
+  /// `execute` for a caller that answers someone else (an HTTP request, a websocket message,
+  /// a peer, a tool call): casts `args` to the declared parameter types, runs the command,
+  /// and never panics. Arguments that do not fit, a failed flow, a failed Rust / Python /
+  /// JavaScript command and a panic on the way are all `Err`.
+  pub fn run(&self, args: DataObject) -> Result<DataObject, CodeException> {
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    match catch_unwind(AssertUnwindSafe(|| {
+      if let Err(m) = self.try_cast_params(args.clone()) { return Err(CodeException::command(&m)); }
+      self.execute(args)
+    })) {
+      Ok(r) => r,
+      Err(p) => Err(CodeException::command(&crate::rustcmd::panic_message(&*p))),
+    }
+  }
+
+  /// The response object for a successful run's raw result `o` (what `execute` returned:
+  /// `{"a": value}` for a Rust, Python or JavaScript command, the outputs for a flow), by the
+  /// command's declared return type:
+  /// - FLAT: the returned object IS the response;
+  /// - String: `{"msg": value}`;
+  /// - anything else: `{"data": value}`;
+  /// with `"status": "ok"` added when the response carries no status of its own. A value the
+  /// command RETURNED stays where it is: a JSONObject command that returns
+  /// `{"status": "err"}` answers `{"status": "ok", "data": {"status": "err"}}`. Only a real
+  /// failure (`Err` from `execute` / `run`) is an error response - see `respond`.
+  pub fn format_result(&self, o: DataObject) -> DataObject {
+    let keys = o.clone().keys();
+    let mut d;
+    if o.has("status") && o.get_property("status").is_string() && o.get_string("status") == "err" {
+      d = o;
+    }
+    else if self.return_type == "FLAT" {
+      if self.lang == "flow" && keys.len() > 1 { d = o; }
+      else if o.has("a") { d = o.get_object("a"); }
+      else if o.has("data") { d = o.get_object("data"); }
+      else if keys.is_empty() { d = o; } // nothing delivered (a flow that terminated before any output)
+      else { d = o.get_property(&keys[0]).object(); } // panics if the only value is not an object
+    }
+    else {
+      d = DataObject::new();
+      let v;
+      if o.has("a") { v = o.get_property("a"); }
+      else if o.has("data") { v = o.get_property("data"); }
+      else if o.has("msg") { v = o.get_property("msg"); }
+      else if keys.is_empty() { v = Data::DNull; }
+      else if self.lang == "flow" && keys.len() > 1 { v = Data::DObject(o.data_ref); } // a multi-output flow: the whole result
+      else { v = o.get_property(&keys[0]); }
+      if self.return_type == "String" { d.set_property("msg", v); } else { d.set_property("data", v); }
+    }
+    if !d.has("status") { d.put_string("status", "ok"); }
+    d
+  }
+
+  /// Run the command and answer the one response shape every surface uses (HTTP, websocket,
+  /// peer calls, app.exec, tools): `format_result` of the result on success, the failure's
+  /// envelope `{"status": "err", "msg", ["flow_error"]}` otherwise. Never panics. The bool is
+  /// true when the command FAILED (as opposed to returning something, whatever it says).
+  pub fn respond(&self, args: DataObject) -> (DataObject, bool) {
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    match self.run(args) {
+      Ok(o) => match catch_unwind(AssertUnwindSafe(|| self.format_result(o))) {
+        Ok(d) => (d, false),
+        Err(p) => (CodeException::command(&format!("{}:{} returned a result that does not fit its return type {}: {}", self.lib, self.name, self.return_type, crate::rustcmd::panic_message(&*p))).to_envelope(), true),
+      },
+      Err(e) => (e.to_envelope(), true),
+    }
+  }
+
   pub fn src(&self) -> Case {
     if let Source::Flow(f) = &self.src { f.duplicate() } else { panic!("Not flow code"); }
   }

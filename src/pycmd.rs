@@ -60,15 +60,17 @@ impl PyCmd {
   pub fn execute(&self, args: DataObject) -> Result<DataObject, CodeException> {
     let call = match PyCmd::prepare(&self.lib, &self.id, args) {
       Ok(c) => c,
-      Err(msg) => return Ok(err_envelope(&msg)),
+      Err(msg) => return Err(CodeException::command(&msg)),
     };
-    Ok(match run(&call) {
-      Ok(envelope) => envelope,
+    // A failure is Err, like a failed Rust command's (rustcmd::RustCmd::execute): never a
+    // value under `a` that a caller could take for the command's return.
+    match run(&call) {
+      Ok(envelope) => Ok(envelope),
       Err(msg) => {
         eprintln!("Python command {} failed: {}", call.label, msg);
-        err_envelope(&msg)
+        Err(CodeException::command(&msg))
       }
-    })
+    }
   }
 
   /// The command's paths and names, with no arguments.
