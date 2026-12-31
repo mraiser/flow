@@ -3,6 +3,10 @@
 //! a value of "nice peer\ngroups=admin" came back as a second `groups` key. Each line
 //! break (\n or \r) is now written as a space.
 //!
+//! The lines are written in sorted key order: a DataObject yields its pairs in hash-map
+//! order, which is not the same from write to write, so two files with the same content
+//! could differ byte for byte.
+//!
 //! Lives in tests/ because src/flowlang/file/write_properties.rs is GENERATED from the
 //! data store and a rebuild would discard anything added to it.
 
@@ -45,4 +49,32 @@ fn a_line_break_never_starts_a_new_pair() {
   assert_eq!(back.get_string("plain"), "a=b c");
   assert_eq!(back.get_string("port"), "5773");
   let _ = std::fs::remove_file(&p);
+}
+
+#[test]
+fn lines_are_written_in_sorted_key_order() {
+  let store = std::env::temp_dir().join(format!("flowlang_write_properties_store_{}", std::process::id()));
+  std::fs::create_dir_all(&store).unwrap();
+  flowlang::datastore::DataStore::init(store.to_str().unwrap());
+  let keys = ["version", "id", "name", "libraries", "ctldb", "desc", "Zed", "author", "img", "forsale", "price", "class"];
+  let mut first = String::new();
+  for round in 0..8 {
+    let p = path(&format!("sorted{}.properties", round));
+    let mut o = DataObject::new();
+    // insertion order differs per round; the file must not
+    for i in 0..keys.len() {
+      let k = keys[(i * 5 + round) % keys.len()];
+      o.put_string(k, &format!("value of {}", k));
+    }
+    assert_eq!(write_properties(p.clone(), o), "OK");
+    let text = std::fs::read_to_string(&p).unwrap();
+    let got: Vec<&str> = text.lines().map(|l| l.split('=').next().unwrap()).collect();
+    let mut want: Vec<&str> = keys.to_vec();
+    want.sort();
+    assert_eq!(got, want, "keys in sorted order: {:?}", text);
+    if round == 0 { first = text; } else { assert_eq!(text, first, "same content, same bytes"); }
+    let back = read_properties(p.clone());
+    for k in keys { assert_eq!(back.get_string(k), format!("value of {}", k)); }
+    let _ = std::fs::remove_file(&p);
+  }
 }
