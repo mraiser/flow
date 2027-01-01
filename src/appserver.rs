@@ -323,6 +323,14 @@ pub fn init_globals() -> DataObject {
   let s = s.trim().to_string();
   let sa = s.split(",");
   
+  // init_globals is rerun while the server runs (library install/update,
+  // app settings, deleting a library). Apps keep live state on their
+  // system.apps.<app> object and their threads hold on to it (the camera's
+  // capture: pid, streams, last_keyframe), so a rerun keeps the object of
+  // every app still configured and refreshes only "runtime" and "app".
+  let old_apps = if first_time { DataObject::new() }
+    else { system.try_get_object("apps").unwrap_or_else(|_| DataObject::new()) };
+
   let mut apps = DataObject::new();
   let default_app;
   if config.has("default_app") { default_app = config.get_string("default_app"); }
@@ -332,7 +340,7 @@ pub fn init_globals() -> DataObject {
   system.put_object("libraries", libraries.clone());
   
   for i in sa {
-    let mut o = DataObject::new();
+    let mut o = old_apps.try_get_object(i).unwrap_or_else(|_| DataObject::new());
     o.put_string("id", i);
     let path_base = "runtime/".to_string()+i+"/";
     let path = path_base.to_owned()+"botd.properties";
