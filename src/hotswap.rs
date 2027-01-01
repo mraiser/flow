@@ -304,27 +304,99 @@ pub fn rescan() {
 // Store discovery and path resolution
 // ---------------------------------------------------------------------------
 
-/// Every distinct crate root the store declares as FFI. The root is the
-/// load unit — multiple libraries may share one crate.
-fn ffi_roots() -> Vec<String> {
-    let store = DataStore::new();
+/// One library's crate info, remembered against the stat of the meta.json
+/// it was parsed from (`None` = the library has no meta.json).
+struct MetaEntry {
+    stat: Option<FileStat>,
+    root: String,
+    is_ffi: bool,
+}
+
+// Library name -> its last parsed crate info. The poller asks for the FFI
+// roots every tick; without this each tick parsed every meta.json into a
+// fresh DataObject, and ndata frees nothing until someone calls gc() - an
+// idle host (`newbound mcp` between tool calls) grew without bound.
+static META_CACHE: OnceLock<Mutex<HashMap<String, MetaEntry>>> = OnceLock::new();
+
+fn stat_file(path: &Path) -> Option<FileStat> {
+    let md = std::fs::metadata(path).ok()?;
+    Some((md.modified().ok()?, md.len()))
+}
+
+/// Every distinct crate root `store` declares as FFI, plus how many
+/// meta.json files had to be parsed to answer. A meta.json is parsed only
+/// when its (mtime, len) differs from the cached one - the same change test
+/// the poller applies to dylibs - so a steady-state scan is one read_dir
+/// and one stat per library and touches no ndata. Libraries that vanished
+/// are dropped from `cache`.
+fn scan_ffi_roots(
+    store: &DataStore,
+    cache: &mut HashMap<String, MetaEntry>,
+) -> (Vec<String>, usize) {
     let mut roots: Vec<String> = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(&store.root) {
-        for entry in entries.flatten() {
-            if !entry.path().is_dir() {
-                continue;
-            }
-            let lib = match entry.file_name().into_string() {
-                Ok(s) => s,
-                Err(_) => continue,
-            };
-            let (root, is_ffi) = store.lib_crate_info(&lib);
-            if is_ffi && root != "." && !roots.contains(&root) {
-                roots.push(root);
-            }
+    let mut seen: Vec<String> = Vec::new();
+    let mut parsed = 0usize;
+    let entries = match std::fs::read_dir(&store.root) {
+        Ok(e) => e,
+        // An unreadable store says nothing about its libraries: keep the
+        // cache and report no roots, as before.
+        Err(_) => return (roots, parsed),
+    };
+    for entry in entries.flatten() {
+        if !entry.path().is_dir() {
+            continue;
         }
+        let lib = match entry.file_name().into_string() {
+            Ok(s) => s,
+            Err(_) => continue,
+        };
+        let stat = stat_file(&store.root.join(&lib).join("meta.json"));
+        let fresh = matches!(cache.get(&lib), Some(e) if e.stat == stat);
+        if !fresh {
+            let (root, is_ffi) = if stat.is_some() {
+                parsed += 1;
+                // A meta.json caught half-written must not kill the caller
+                // (the poller thread): treat it as non-FFI under this stat;
+                // the finished write changes the stat and is parsed again.
+                let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    store.lib_crate_info(&lib)
+                }));
+                match attempt {
+                    Ok(info) => info,
+                    Err(_) => {
+                        eprintln!("hotswap: could not read meta.json of '{}'", lib);
+                        ("cmd".to_string(), false)
+                    }
+                }
+            } else {
+                ("cmd".to_string(), false)
+            };
+            cache.insert(lib.clone(), MetaEntry { stat, root, is_ffi });
+        }
+        let e = &cache[&lib];
+        if e.is_ffi && e.root != "." && !roots.contains(&e.root) {
+            roots.push(e.root.clone());
+        }
+        seen.push(lib);
     }
-    roots
+    cache.retain(|lib, _| seen.contains(lib));
+    (roots, parsed)
+}
+
+/// [`scan_ffi_roots`] over the process's store and the shared cache.
+fn ffi_roots_counted() -> (Vec<String>, usize) {
+    let store = DataStore::new();
+    let mut cache = META_CACHE
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    scan_ffi_roots(&store, &mut cache)
+}
+
+/// Every distinct crate root the store declares as FFI. The root is the
+/// load unit - multiple libraries may share one crate.
+fn ffi_roots() -> Vec<String> {
+    ffi_roots_counted().0
 }
 
 /// Where `root`'s dylib lands. Crate roots resolve exactly as
@@ -357,8 +429,7 @@ fn dylib_path(root: &str) -> PathBuf {
 }
 
 fn stat_dylib(root: &str) -> Option<FileStat> {
-    let md = std::fs::metadata(dylib_path(root)).ok()?;
-    Some((md.modified().ok()?, md.len()))
+    stat_file(&dylib_path(root))
 }
 
 // ---------------------------------------------------------------------------
@@ -554,9 +625,13 @@ fn start_poller() {
                 // A stat that failed to load is not retried until it changes,
                 // so a broken build logs once instead of every other tick.
                 let mut failed: HashMap<String, FileStat> = HashMap::new();
+                // The first tick collects what `start`'s own scan dropped.
+                let mut dirty = true;
                 loop {
                     std::thread::sleep(std::time::Duration::from_millis(ms));
-                    for root in ffi_roots() {
+                    let (roots, parsed) = ffi_roots_counted();
+                    dirty |= parsed > 0;
+                    for root in roots {
                         let current = match stat_dylib(&root) {
                             Some(s) => s,
                             None => {
@@ -579,6 +654,7 @@ fn start_poller() {
                             }
                         }
                         if act {
+                            dirty = true;
                             println!("hotswap: '{}' dylib changed or appeared; loading", root);
                             if let Err(e) = load_generation(&root) {
                                 eprintln!("hotswap: reload of '{}' failed: {}", root, e);
@@ -587,6 +663,14 @@ fn start_poller() {
                                 failed.remove(&root);
                             }
                         }
+                    }
+                    // ndata frees dropped handles only in gc(), and on an
+                    // idle host nobody else calls it. A steady-state tick
+                    // drops nothing, so only ticks that parsed a meta.json
+                    // or loaded a dylib collect.
+                    if dirty {
+                        DataStore::gc();
+                        dirty = false;
                     }
                 }
             })
@@ -669,6 +753,68 @@ mod tests {
             crate::datastore::crate_info_from_meta(&m),
             ("cmd".to_string(), false)
         );
+    }
+
+    #[test]
+    fn scan_parses_a_meta_only_when_its_stat_changes() {
+        crate::builder::test_init();
+        let base = std::env::temp_dir().join(format!("nb_hotswap_scan_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let data = base.join("data");
+        let put = |lib: &str, meta: &str| {
+            std::fs::create_dir_all(data.join(lib)).unwrap();
+            std::fs::write(data.join(lib).join("meta.json"), meta).unwrap();
+        };
+        put("alpha", r#"{"root":"alpha_crate","cargo":{"ffi":true}}"#);
+        put("beta", r#"{"root":"beta_crate"}"#);
+        std::fs::create_dir_all(data.join("bare")).unwrap(); // no meta.json
+        std::fs::write(data.join("stray.txt"), "not a library").unwrap();
+
+        let store = DataStore { root: data.clone() };
+        let mut cache: HashMap<String, MetaEntry> = HashMap::new();
+
+        // First scan parses the two metas that exist.
+        let (roots, parsed) = scan_ffi_roots(&store, &mut cache);
+        assert_eq!(roots, vec!["alpha_crate".to_string()]);
+        assert_eq!(parsed, 2);
+        assert_eq!(cache.len(), 3);
+
+        // Steady state: same answer, nothing parsed.
+        for _ in 0..50 {
+            let (roots, parsed) = scan_ffi_roots(&store, &mut cache);
+            assert_eq!(roots, vec!["alpha_crate".to_string()]);
+            assert_eq!(parsed, 0);
+        }
+
+        // A changed meta (different length) is parsed again, alone.
+        put("beta", r#"{"root":"beta_crate","cargo":{"ffi":true}}"#);
+        let (mut roots, parsed) = scan_ffi_roots(&store, &mut cache);
+        roots.sort();
+        assert_eq!(roots, vec!["alpha_crate".to_string(), "beta_crate".to_string()]);
+        assert_eq!(parsed, 1);
+
+        // A meta.json appearing where there was none is picked up.
+        put("bare", r#"{"root":"alpha_crate","cargo":{"ffi":true}}"#);
+        let (roots, parsed) = scan_ffi_roots(&store, &mut cache);
+        assert_eq!(roots.len(), 2); // shares alpha's root: still two roots
+        assert_eq!(parsed, 1);
+
+        // Malformed JSON neither panics nor is re-read every scan.
+        put("beta", "{\"root\":");
+        let (roots, parsed) = scan_ffi_roots(&store, &mut cache);
+        assert_eq!(roots, vec!["alpha_crate".to_string()]);
+        assert_eq!(parsed, 1);
+        assert_eq!(scan_ffi_roots(&store, &mut cache).1, 0);
+
+        // A removed library leaves the answer and the cache.
+        std::fs::remove_dir_all(data.join("alpha")).unwrap();
+        std::fs::remove_dir_all(data.join("bare")).unwrap();
+        let (roots, parsed) = scan_ffi_roots(&store, &mut cache);
+        assert!(roots.is_empty());
+        assert_eq!(parsed, 0);
+        assert_eq!(cache.len(), 1);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     fn t_alpha(o: DataObject) -> DataObject {

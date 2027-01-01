@@ -20,7 +20,7 @@
 //! crate path — a glob import of the module form resolves `flowlang::rustcmd` into the generated module (E0433).
 //! A leading `::` can only mean the crate.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fs::{create_dir_all, read_dir};
 
 use crate::DataStore;
@@ -39,11 +39,18 @@ struct ApiCommand {
 
 /// Scans all libraries and commands to generate a typed Rust API, writing
 /// `src/api.rs` into every sub-crate (libraries whose root is not ".").
+///
+/// Each crate gets its OWN file: the libraries rooted in that crate plus the
+/// libraries they declare in their meta.json `uses` list (see
+/// [`crate_api_libs`]). A crate holding a library with no `uses` field gets
+/// every library, as before. A file whose content did not change is not
+/// rewritten, so cargo does not rebuild the crate for it.
 pub(crate) fn rebuild_rust_api() {
     let store = DataStore::new();
     let project_top_level_path = get_project_top_level_path();
 
-    let mut crates = HashSet::new();
+    let mut crates = BTreeSet::new();
+    let mut libs: Vec<LibUses> = Vec::new();
     let mut lib_names = Vec::new();
     let lib_entries = read_dir("data")
         .expect("Failed to read 'data' directory for API rebuilding.");
@@ -53,8 +60,9 @@ pub(crate) fn rebuild_rust_api() {
         let lib_metadata = store.lib_info(&lib_name);
         let (root_name, _) = get_crate_info(&lib_metadata);
         if root_name != "." {
-            crates.insert(root_name);
+            crates.insert(root_name.clone());
         }
+        libs.push((lib_name.clone(), root_name, declared_uses(&lib_metadata)));
         if store.exists(&lib_name, "controls") {
             lib_names.push(lib_name);
         }
@@ -62,16 +70,82 @@ pub(crate) fn rebuild_rust_api() {
     // read_dir order is filesystem-dependent; sort so the output is stable.
     lib_names.sort();
 
-    let final_api_code = generate_api_code(&store, &lib_names);
+    // One generated module per library, built on first use and shared by
+    // every crate that includes it.
+    let mut modules: HashMap<String, String> = HashMap::new();
 
     for crate_name in crates {
-        let api_file_path = project_top_level_path.join(crate_name).join("src").join("api.rs");
+        for (lib, root, uses) in &libs {
+            if root != &crate_name { continue; }
+            for used in uses.iter().flatten() {
+                if used != "*" && !lib_names.contains(used) {
+                    eprintln!("WARNING: library {} uses {}, which is not installed - it is left out of {}/src/api.rs",
+                              lib, used, crate_name);
+                }
+            }
+        }
+        let mut code = HEADER.to_string();
+        for lib_name in crate_api_libs(&crate_name, &libs, &lib_names) {
+            let module = modules.entry(lib_name.clone())
+                .or_insert_with(|| generate_lib_module(&store, &lib_name));
+            code.push_str(module);
+        }
+
+        let api_file_path = project_top_level_path.join(&crate_name).join("src").join("api.rs");
+        if std::fs::read_to_string(&api_file_path).map(|old| old == code).unwrap_or(false) {
+            continue;
+        }
         if let Some(parent_dir) = api_file_path.parent() {
             create_dir_all(parent_dir).expect(&format!("Failed to create directory for api.rs: {:?}", parent_dir));
         }
-        std::fs::write(&api_file_path, &final_api_code)
+        std::fs::write(&api_file_path, &code)
             .expect(&format!("Unable to write API file to {:?}", api_file_path));
     }
+}
+
+/// (library, crate root, declared `uses`) - one per library in the store.
+type LibUses = (String, String, Option<Vec<String>>);
+
+/// A library's `uses` list from its meta.json: the OTHER libraries whose
+/// commands its Rust code calls through `crate::api`. `None` when the field
+/// is absent or not an array - the library has not declared anything.
+fn declared_uses(meta: &crate::DataObject) -> Option<Vec<String>> {
+    if !meta.has("uses") || !meta.get_property("uses").is_array() {
+        return None;
+    }
+    let mut uses = Vec::new();
+    for v in meta.get_array("uses").objects() {
+        if v.is_string() {
+            let name = v.string().trim().to_string();
+            if !name.is_empty() { uses.push(name); }
+        }
+    }
+    Some(uses)
+}
+
+/// Which libraries one crate's `api.rs` covers, in sorted order.
+///
+/// The libraries rooted in the crate, plus every library they name in `uses`.
+/// Only direct uses: a generated function dispatches by command id at run
+/// time, so it needs nothing from the callee's own dependencies. When any
+/// library in the crate has no `uses` list, or lists `*`, the crate gets
+/// every available library - what every crate got before `uses` existed, and
+/// what a scratch crate that may call anything wants. A used library that is
+/// not in `available` is left out.
+pub fn crate_api_libs(crate_name: &str, libs: &[LibUses], available: &[String]) -> Vec<String> {
+    let mut wanted = BTreeSet::new();
+    for (lib, root, uses) in libs {
+        if root != crate_name { continue; }
+        match uses {
+            None => return available.to_vec(),
+            Some(list) => {
+                if list.iter().any(|u| u == "*") { return available.to_vec(); }
+                wanted.insert(lib.clone());
+                wanted.extend(list.iter().cloned());
+            }
+        }
+    }
+    available.iter().filter(|l| wanted.contains(*l)).cloned().collect()
 }
 
 /// Builds the complete `api.rs` source for the given libraries.
@@ -79,9 +153,17 @@ pub(crate) fn rebuild_rust_api() {
 /// Public so an external harness can generate against any store and compile
 /// the result; `rebuild_rust_api` is this plus the write-to-sub-crates loop.
 pub fn generate_api_code(store: &DataStore, lib_names: &[String]) -> String {
-    let mut modules = String::new();
-
+    let mut code = HEADER.to_string();
     for lib_name in lib_names {
+        code.push_str(&generate_lib_module(store, lib_name));
+    }
+    code
+}
+
+/// Builds one library's `pub mod <lib> { ... }` block.
+fn generate_lib_module(store: &DataStore, lib_name: &str) -> String {
+    let mut modules = String::new();
+    {
         let safe_lib = lib_name.replace("-", "_");
         modules.push_str(&format!("pub mod {} {{\n", safe_lib));
 
@@ -142,8 +224,7 @@ pub fn generate_api_code(store: &DataStore, lib_names: &[String]) -> String {
 
         modules.push_str("}\n\n");
     }
-
-    format!("{}{}", HEADER, modules)
+    modules
 }
 
 const HEADER: &str = r#"#![allow(non_camel_case_types, unused_variables, unused_imports, dead_code)]
@@ -237,6 +318,47 @@ mod tests {
 
         // a known command appears as a plain function with its real signature
         assert!(src.contains("pub fn hex_encode(a: String) -> String {"));
+    }
+
+    #[test]
+    fn a_crate_api_covers_its_own_libraries_and_what_they_use() {
+        let s = |x: &str| x.to_string();
+        let uses = |v: &[&str]| Some(v.iter().map(|x| x.to_string()).collect::<Vec<_>>());
+        let libs: Vec<LibUses> = vec![
+            (s("app"), s("core"), uses(&[])),
+            (s("dev"), s("core"), uses(&["app"])),
+            (s("shop"), s("shop"), uses(&["dev", "missing"])),
+            (s("old"), s("old"), None),
+            (s("pad"), s("pad"), uses(&["*"])),
+            (s("half"), s("mixed"), uses(&[])),
+            (s("other"), s("mixed"), None),
+            (s("nocode"), s("core"), uses(&[])),
+        ];
+        // "nocode" has no controls index, so it is not available
+        let available: Vec<String> = ["app", "dev", "half", "old", "other", "pad", "shop"]
+            .iter().map(|x| x.to_string()).collect();
+
+        assert_eq!(crate_api_libs("core", &libs, &available), vec!["app", "dev"]);
+        // own library + direct uses only (dev's use of app does not carry over);
+        // a used library that is not installed is left out
+        assert_eq!(crate_api_libs("shop", &libs, &available), vec!["dev", "shop"]);
+        // no uses list, a `*`, or one undeclared library in the crate = everything
+        assert_eq!(crate_api_libs("old", &libs, &available), available);
+        assert_eq!(crate_api_libs("pad", &libs, &available), available);
+        assert_eq!(crate_api_libs("mixed", &libs, &available), available);
+        // a crate no library is rooted in gets nothing
+        assert!(crate_api_libs("nobody", &libs, &available).is_empty());
+    }
+
+    #[test]
+    fn uses_is_read_from_meta_json() {
+        crate::builder::test_init();
+        let meta = |t: &str| crate::DataObject::from_string(t);
+        assert_eq!(declared_uses(&meta("{}")), None);
+        assert_eq!(declared_uses(&meta(r#"{"uses":"app"}"#)), None);
+        assert_eq!(declared_uses(&meta(r#"{"uses":[]}"#)), Some(vec![]));
+        assert_eq!(declared_uses(&meta(r#"{"uses":["app"," dev ","",3]}"#)),
+                   Some(vec!["app".to_string(), "dev".to_string()]));
     }
 
     #[test]

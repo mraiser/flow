@@ -211,6 +211,19 @@ commands can be called like ordinary functions:
 let sum = api::testflow::testflow::test_add(300, 120);
 ```
 
+Each crate gets its own `api.rs`. A library can list the other libraries its
+Rust calls in its `meta.json`:
+
+```json
+{ "root": "shop", "uses": ["app", "peer"] }
+```
+
+A crate's `api.rs` then holds the libraries rooted in that crate plus the ones
+they list in `uses` (direct uses only). A crate holding a library with no
+`uses` field, or with `"*"` in it, gets every library in the store. A call to
+a library that is not listed fails to compile (`cannot find ... in api`). A
+file whose content did not change is not rewritten.
+
 As of 0.3.30 the previous struct-based form
 (`api::new().testflow.testflow.test_add(...)`) still works but is deprecated;
 each method's deprecation warning names its replacement path. The struct
